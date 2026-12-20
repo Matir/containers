@@ -2,7 +2,7 @@ FROM docker.io/library/debian:forky-slim
 
 LABEL maintainer="Matir <matir@users.noreply.github.com>" \
       org.opencontainers.image.authors="Matir <matir@users.noreply.github.com>" \
-      org.opencontainers.image.base.name="docker.io/library/debian:trixie-slim"
+      org.opencontainers.image.base.name="docker.io/library/debian:forky-slim"
 
 # Add Docker CLI, Google Cloud CLI, and Rizin (OBS) repos, then install everything in one layer
 RUN apt-get update && \
