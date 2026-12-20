@@ -1,0 +1,94 @@
+name: Build and publish images
+
+# Reusable workflow: builds (and on main, pushes) each image in the `images` input.
+# Called by publish-container.yml once per build stage.
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: JSON array of image directories to build
+        required: true
+        type: string
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_BASE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push-image:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # This strategy creates a parallel build for each image, which speeds up the overall workflow.
+    strategy:
+      matrix:
+        image: ${{ fromJson(inputs.images) }}
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      # These steps set up QEMU and Buildx to enable multi-platform builds.
+      - name: Setup qemu
+        uses: docker/setup-qemu-action@v4
+      - name: Setup buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install Syft
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/bin"
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b "${GITHUB_WORKSPACE}/bin"
+          echo "${GITHUB_WORKSPACE}/bin" >> "$GITHUB_PATH"
+
+      - name: Log in to the Container registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Get named tag
+        id: namedtag
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          echo "namedtag=$(cat "./${IMAGE}/.tag" 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@703896b4f30f62d53f5530a80bcdc589a3f702bc
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_BASE_NAME }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ steps.namedtag.outputs.namedtag }},enable=${{ steps.namedtag.outputs.namedtag != '' }}
+            type=schedule
+            type=ref,event=branch
+            type=ref,event=tag
+            type=ref,event=pr
+      - name: Build and push Docker image
+        id: build-push
+        uses: docker/build-push-action@cb941d0b895b09c17fa011d41c411b33c752cf28
+        with:
+          context: ${{ matrix.image }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          load: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Generate SBOM
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          FIRST_TAG=$(echo "${TAGS}" | head -n 1)
+          .github/scripts/generate-sbom.sh "${FIRST_TAG}"
+      - name: Generate artifact attestation
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_BASE_NAME }}/${{ matrix.image }}
+          subject-digest: ${{ steps.build-push.outputs.digest }}
+          push-to-registry: true
